@@ -1,0 +1,83 @@
+name: Self-Service Logs & Restart (No SSH)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operation to run on opl-eval-app-<slug>"
+        required: true
+        default: "logs"
+        type: choice
+        options:
+          - logs
+          - restart
+      tail:
+        description: "Number of tail log lines (max 200)"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  ops:
+    runs-on: ubuntu-latest
+    env:
+      EVAL_ORIGIN: ${{ vars.EVAL_ORIGIN || 'https://eval.medopl.com' }}
+      EVAL_SLUG: ${{ vars.EVAL_SLUG }}
+      EVAL_DEPLOY_TOKEN: ${{ secrets.EVAL_DEPLOY_TOKEN }}
+      OPS_ACTION: ${{ inputs.action }}
+      OPS_TAIL: ${{ inputs.tail }}
+    steps:
+      - name: Execute signed ops request against opl-eval-agent
+        run: |
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+
+          repo_name = os.environ.get("GITHUB_REPOSITORY", "").split("/")[-1]
+          slug = (os.environ.get("EVAL_SLUG") or "").strip()
+          if not slug:
+              slug = repo_name[5:] if repo_name.startswith("eval-") else repo_name
+          token = (os.environ.get("EVAL_DEPLOY_TOKEN") or "").strip()
+          if not token:
+              print("ERROR: Missing EVAL_DEPLOY_TOKEN secret", file=sys.stderr)
+              sys.exit(1)
+          origin = (os.environ.get("EVAL_ORIGIN") or "https://eval.medopl.com").rstrip("/")
+          action = os.environ.get("OPS_ACTION", "logs").strip()
+          tail = max(1, min(int(os.environ.get("OPS_TAIL") or "120"), 200))
+
+          if action == "logs":
+              method = "GET"
+              path = f"/_ops/apps/{slug}/logs?tail={tail}"
+              body = b""
+          else:
+              method = "POST"
+              path = f"/_ops/apps/{slug}/restart"
+              body = b""
+
+          ts = str(int(time.time()))
+          msg = f"{ts}\n{method}\n{path}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
+          sig = hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+          req = urllib.request.Request(
+              f"{origin}{path}",
+              data=body if method == "POST" else None,
+              headers={
+                  "X-Eval-Slug": slug,
+                  "X-Eval-Timestamp": ts,
+                  "X-Eval-Signature": sig,
+                  "User-Agent": "opl-eval-ops-action/1.0",
+              },
+              method=method,
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30.0) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+                  if action == "logs":
+                      print(data.get("logs", ""))
+                  else:
+                      print(json.dumps(data, ensure_ascii=False, indent=2))
+          except urllib.error.HTTPError as he:
+              print(f"HTTP {he.code}: {he.read().decode('utf-8', 'replace')}", file=sys.stderr)
+              sys.exit(1)
+          PY

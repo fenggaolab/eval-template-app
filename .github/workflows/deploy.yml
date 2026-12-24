@@ -1,0 +1,110 @@
+name: Build GHCR Image & Rolling Deploy
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      simulate_unhealthy:
+        description: "Build & attempt deploy of a /healthz=500 image to verify automatic rollback"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      EVAL_ORIGIN: ${{ vars.EVAL_ORIGIN || 'https://eval.medopl.com' }}
+      EVAL_SLUG: ${{ vars.EVAL_SLUG }}
+      EVAL_DEPLOY_TOKEN: ${{ secrets.EVAL_DEPLOY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run L0 contract unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase GHCR image repository
+        id: meta
+        run: |
+          IMAGE_REPO=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          TAG_SUFFIX="${{ inputs.simulate_unhealthy == 'true' && 'unhealthy-drill' || 'latest' }}"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "tag_suffix=${TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push container image to GHCR (zero host docker build)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            SIMULATE_UNHEALTHY=${{ inputs.simulate_unhealthy == 'true' && '1' || '0' }}
+          tags: |
+            ${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag_suffix }}
+            ${{ steps.meta.outputs.image_repo }}:${{ github.sha }}
+
+      - name: Trigger digest-pinned deploy via opl-eval-agent HMAC-SHA256
+        if: env.EVAL_DEPLOY_TOKEN != ''
+        env:
+          PINNED_IMAGE: "${{ steps.meta.outputs.image_repo }}@${{ steps.build.outputs.digest }}"
+          EXPECT_ROLLBACK: "${{ inputs.simulate_unhealthy == 'true' && '1' || '0' }}"
+        run: |
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+
+          repo_name = os.environ.get("GITHUB_REPOSITORY", "").split("/")[-1]
+          slug = (os.environ.get("EVAL_SLUG") or "").strip()
+          if not slug:
+              slug = repo_name[5:] if repo_name.startswith("eval-") else repo_name
+          token = os.environ["EVAL_DEPLOY_TOKEN"].strip()
+          origin = (os.environ.get("EVAL_ORIGIN") or "https://eval.medopl.com").rstrip("/")
+          pinned_image = os.environ["PINNED_IMAGE"].strip()
+          expect_rollback = os.environ.get("EXPECT_ROLLBACK") == "1"
+
+          path = f"/_ops/apps/{slug}/deploy"
+          body = json.dumps({"image": pinned_image}, separators=(",", ":")).encode("utf-8")
+          ts = str(int(time.time()))
+          msg = f"{ts}\nPOST\n{path}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
+          sig = hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+          req = urllib.request.Request(
+              f"{origin}{path}",
+              data=body,
+              headers={
+                  "Content-Type": "application/json",
+                  "X-Eval-Slug": slug,
+                  "X-Eval-Timestamp": ts,
+                  "X-Eval-Signature": sig,
+                  "User-Agent": "opl-eval-deploy-action/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=45.0) as resp:
+                  text = resp.read().decode("utf-8")
+                  print(f"Deploy HTTP {resp.status}: {text}")
+                  if expect_rollback:
+                      print("ERROR: Expected unhealthy drill to fail and roll back!", file=sys.stderr)
+                      sys.exit(1)
+          except urllib.error.HTTPError as he:
+              err_body = he.read().decode("utf-8", "replace")
+              print(f"Deploy HTTP {he.code}: {err_body}")
+              if expect_rollback and he.code == 502 and '"rolled_back":true' in err_body.replace(" ", ""):
+                  print("Verified automatic rollback on unhealthy digest drill.")
+                  sys.exit(0)
+              sys.exit(1)
+          PY
