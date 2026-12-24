@@ -62,6 +62,8 @@ jobs:
         env:
           PINNED_IMAGE: "${{ steps.meta.outputs.image_repo }}@${{ steps.build.outputs.digest }}"
           EXPECT_ROLLBACK: "${{ inputs.simulate_unhealthy == 'true' && '1' || '0' }}"
+          GHCR_USER: "${{ github.actor }}"
+          GHCR_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           python3 - <<'PY'
           import hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
@@ -74,9 +76,15 @@ jobs:
           origin = (os.environ.get("EVAL_ORIGIN") or "https://eval.medopl.com").rstrip("/")
           pinned_image = os.environ["PINNED_IMAGE"].strip()
           expect_rollback = os.environ.get("EXPECT_ROLLBACK") == "1"
+          ghcr_user = (os.environ.get("GHCR_USER") or "x-access-token").strip()
+          ghcr_token = (os.environ.get("GHCR_TOKEN") or "").strip()
 
           path = f"/_ops/apps/{slug}/deploy"
-          body = json.dumps({"image": pinned_image}, separators=(",", ":")).encode("utf-8")
+          payload = {"image": pinned_image}
+          if ghcr_token:
+              payload["ghcr_user"] = ghcr_user
+              payload["ghcr_token"] = ghcr_token
+          body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
           ts = str(int(time.time()))
           msg = f"{ts}\nPOST\n{path}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
           sig = hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
