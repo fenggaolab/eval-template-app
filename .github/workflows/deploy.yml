@@ -18,7 +18,7 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     env:
-      EVAL_ORIGIN: ${{ vars.EVAL_ORIGIN || 'https://eval.medopl.com' }}
+      EVAL_ORIGIN: ${{ vars.EVAL_ORIGIN || 'https://eval.example.org' }}
       EVAL_SLUG: ${{ vars.EVAL_SLUG }}
       EVAL_DEPLOY_TOKEN: ${{ secrets.EVAL_DEPLOY_TOKEN }}
     steps:
@@ -73,7 +73,7 @@ jobs:
           if not slug:
               slug = repo_name[5:] if repo_name.startswith("eval-") else repo_name
           token = os.environ["EVAL_DEPLOY_TOKEN"].strip()
-          origin = (os.environ.get("EVAL_ORIGIN") or "https://eval.medopl.com").rstrip("/")
+          origin = (os.environ.get("EVAL_ORIGIN") or "https://eval.example.org").rstrip("/")
           pinned_image = os.environ["PINNED_IMAGE"].strip()
           expect_rollback = os.environ.get("EXPECT_ROLLBACK") == "1"
           ghcr_user = (os.environ.get("GHCR_USER") or "x-access-token").strip()
