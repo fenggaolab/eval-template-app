@@ -13,7 +13,7 @@
 
 ## 免 SSH 自助发布与运维
 
-1. **准入与配置**：向课题组私有管理主仓 `<org>/opl-eval-ops` 提交 `projects/registry.json` 准入 PR 后，在本仓库 `Settings -> Secrets and variables -> Actions` 配置：
+1. **准入与配置**：向课题组私有管理主仓 `<org>/opl-ops-expert-eval` 提交 `projects/registry.json` 准入 PR 后，在本仓库 `Settings -> Secrets and variables -> Actions` 配置：
    - **Repository Variable** `EVAL_ORIGIN`：评测平台根地址（例如 `https://eval.example.org`）；若仓库名非 `eval-<slug>` 可附加 `EVAL_SLUG=<slug>`。
    - **Repository Secret** `EVAL_DEPLOY_TOKEN`：管理员下发的本项目专属部署密钥。
 2. **自动构建与按 Digest 滚动发布（`.github/workflows/deploy.yml`）**：推送 `main` 后在 GitHub Actions 构建镜像推送至 GHCR（宿主机零 `docker build`），并携带 `EVAL_DEPLOY_TOKEN` 的 HMAC-SHA256 签名调用 `POST /_ops/apps/<slug>/deploy`；若 `/healthz` 在 `30s` 内未就绪，基座自动回滚至上一健康镜像 digest。
