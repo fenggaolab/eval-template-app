@@ -20,12 +20,70 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import pathlib
+import re
 import secrets
 import sqlite3
 import threading
 import time
 from typing import Any
 import urllib.parse
+
+SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{2,31}$")
+RESERVED_SLUGS = frozenset(
+    {
+        "healthz",
+        "_ops",
+        "_core",
+        "api",
+        "admin",
+        "auth",
+        "assets",
+        "static",
+        "favicon.ico",
+    }
+)
+DEFAULT_RUBRIC_VERSION = "l0-reader-v1.0"
+
+
+def validate_slug(slug: str) -> str:
+    if not isinstance(slug, str) or not SLUG_RE.match(slug):
+        raise ValueError(f"Invalid project slug {slug!r}: must match ^[a-z][a-z0-9-]{{2,31}}$")
+    if slug in RESERVED_SLUGS or slug.startswith("_"):
+        raise ValueError(f"Slug {slug!r} conflicts with reserved system prefix")
+    return slug
+
+
+def _normalize_origin(raw: str) -> tuple[str, str] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    parts = urllib.parse.urlsplit(text)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        netloc = host
+    else:
+        netloc = f"{host}:{port}"
+    return scheme, netloc
+
+
+def _normalize_host_header(raw: str, scheme: str) -> str | None:
+    first = raw.split(",", 1)[0].strip()
+    if not first:
+        return None
+    norm = _normalize_origin(f"{scheme}://{first}")
+    return norm[1] if norm is not None else None
+
 
 FAVICON_URI = (
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
@@ -77,6 +135,7 @@ APP_JS = """
   const CFG = JSON.parse(bootEl.textContent);
   const BASE = CFG.base_path;
   const LS_KEY = "eval:" + CFG.slug + ":draft";
+  let CSRF_TOKEN = CFG.csrf_token || "";
 
   const loginForm = document.getElementById("login-form");
   if (loginForm) {
@@ -108,7 +167,11 @@ APP_JS = """
   const outBtn = document.getElementById("logout-btn");
   if (outBtn) {
     outBtn.addEventListener("click", async function () {
-      await fetch(BASE + "/auth/logout", { method: "POST", credentials: "same-origin" });
+      await fetch(BASE + "/auth/logout", {
+        method: "POST",
+        headers: { "X-CSRF-Token": CSRF_TOKEN },
+        credentials: "same-origin"
+      });
       window.location.href = BASE + "/";
     });
   }
@@ -169,7 +232,7 @@ APP_JS = """
       };
       const res = await fetch(BASE + "/api/submit", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
         credentials: "same-origin",
         body: JSON.stringify(body)
       });
@@ -184,6 +247,7 @@ APP_JS = """
     const res = await fetch(BASE + "/api/state", { credentials: "same-origin" });
     if (!res.ok) { window.location.reload(); return; }
     STATE = await res.json();
+    if (STATE.csrf_token) { CSRF_TOKEN = STATE.csrf_token; }
     if (CFG.initial_case_id) {
       const found = STATE.cases.findIndex(function (x) { return x.case_id === CFG.initial_case_id; });
       if (found >= 0) { idx = found; CFG.initial_case_id = null; render(); return; }
@@ -209,9 +273,10 @@ def _utc_iso() -> str:
 class AppStore:
     """Thread-safe SQLite WAL persistence under /data/app.sqlite."""
 
-    def __init__(self, db_path: pathlib.Path, slug: str) -> None:
+    def __init__(self, db_path: pathlib.Path, slug: str, rubric_version: str = DEFAULT_RUBRIC_VERSION) -> None:
         self.db_path = db_path
         self.slug = slug
+        self.rubric_version = rubric_version.strip() or DEFAULT_RUBRIC_VERSION
         self._local = threading.local()
         self._init_db()
 
@@ -285,15 +350,24 @@ class AppStore:
                 if not clean:
                     continue
                 tok = secrets.token_urlsafe(24)
+                tok_hash = _sha256(tok)
                 code = f"{clean}-{secrets.token_hex(3).upper()}"
+                existing = conn.execute(
+                    "SELECT token_sha256, short_code FROM raters WHERE rater_anon_id=?",
+                    (clean,),
+                ).fetchone()
                 conn.execute(
                     """
                     INSERT INTO raters(rater_anon_id, token_sha256, short_code, created_at)
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(rater_anon_id) DO UPDATE SET token_sha256=excluded.token_sha256, short_code=excluded.short_code
                     """,
-                    (clean, _sha256(tok), code, _utc_iso()),
+                    (clean, tok_hash, code, _utc_iso()),
                 )
+                if existing is not None and (
+                    str(existing["token_sha256"]) != tok_hash or str(existing["short_code"]) != code
+                ):
+                    conn.execute("DELETE FROM sessions WHERE rater_anon_id=?", (clean,))
                 out.append({"rater_anon_id": clean, "magic_token": tok, "short_code": code})
             conn.execute("COMMIT;")
         except Exception:
@@ -347,10 +421,22 @@ class AppStore:
         if not raw_sid:
             return None
         row = self._conn().execute(
-            "SELECT rater_anon_id FROM sessions WHERE sid_sha256=? AND expires_ms>?",
+            """
+            SELECT s.rater_anon_id
+              FROM sessions s
+              JOIN raters r ON r.rater_anon_id = s.rater_anon_id
+             WHERE s.sid_sha256=? AND s.expires_ms>?
+            """,
             (_sha256(raw_sid), int(time.time() * 1000)),
         ).fetchone()
         return str(row[0]) if row else None
+
+    def csrf_token_for_sid(self, raw_sid: str) -> str:
+        return hmac.new(
+            self.salt().encode("utf-8"),
+            f"csrf:{_sha256(raw_sid)}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
 
     def logout_sid(self, raw_sid: str | None) -> None:
         if not raw_sid:
@@ -390,7 +476,9 @@ class AppStore:
         if not (1 <= int(confidence) <= 5) or not note.strip():
             raise ValueError("Invalid confidence or empty note")
 
-        eff_dur = max(1, int(duration_ms))
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+            raise ValueError("duration_ms must be a positive integer")
+        eff_dur = duration_ms
         ts = _utc_iso()
         responses = {"preference": pref_val, "confidence": int(confidence), "note": note.strip()}
 
@@ -442,7 +530,7 @@ class AppStore:
             {
                 "schema_version": "opl_eval_export.v1",
                 "project_slug": self.slug,
-                "rubric_version": "l0-reader-v1.0",
+                "rubric_version": self.rubric_version,
                 "case_id": str(r["case_id"]),
                 "rater_anon_id": str(r["rater_anon_id"]),
                 "arm_order": json.loads(str(r["arm_order_json"])),
@@ -454,10 +542,19 @@ class AppStore:
         ]
 
 
-def render_html_shell(base_path: str, slug: str, title: str, body: str, initial_case_id: str | None = None) -> bytes:
+def render_html_shell(
+    base_path: str,
+    slug: str,
+    title: str,
+    body: str,
+    initial_case_id: str | None = None,
+    csrf_token: str | None = None,
+) -> bytes:
     cfg: dict[str, Any] = {"base_path": base_path, "slug": slug}
     if initial_case_id:
         cfg["initial_case_id"] = initial_case_id
+    if csrf_token:
+        cfg["csrf_token"] = csrf_token
     doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -485,11 +582,21 @@ def create_server(
     data_dir: pathlib.Path = pathlib.Path("/data"),
     cookie_secure: bool = True,
     simulate_unhealthy: bool = False,
+    rubric_version: str | None = None,
+    public_origin: str | None = None,
 ) -> ThreadingHTTPServer:
-    norm_base = "/" + base_path.strip("/")
-    slug = norm_base.lstrip("/")
+    slug = validate_slug(base_path.strip("/"))
+    norm_base = f"/{slug}"
     cookie_name = f"eval_{slug}_sid"
-    store = AppStore(data_dir / "app.sqlite", slug)
+    eff_rubric_version = (
+        (rubric_version if rubric_version is not None else os.environ.get("EVAL_RUBRIC_VERSION", "")).strip()
+        or DEFAULT_RUBRIC_VERSION
+    )
+    raw_origin = (public_origin if public_origin is not None else os.environ.get("EVAL_PUBLIC_ORIGIN", "")).strip()
+    eff_origin = _normalize_origin(raw_origin) if raw_origin else None
+    if raw_origin and eff_origin is None:
+        raise ValueError(f"Invalid public_origin {raw_origin!r}")
+    store = AppStore(data_dir / "app.sqlite", slug, rubric_version=eff_rubric_version)
     admin_tok_path = data_dir / "admin.token"
     if not admin_tok_path.is_file():
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -542,6 +649,34 @@ def create_server(
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _check_same_origin(self) -> bool:
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                return False
+            origin_hdr = (self.headers.get("Origin") or "").strip()
+            if not origin_hdr:
+                return True
+            parsed_origin = _normalize_origin(origin_hdr)
+            if parsed_origin is None:
+                return False
+            if eff_origin is not None:
+                return parsed_origin == eff_origin
+            fwd_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            if fwd_proto and parsed_origin[0] != fwd_proto:
+                return False
+            req_host_hdr = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+            expected_netloc = _normalize_host_header(req_host_hdr, parsed_origin[0])
+            return bool(expected_netloc and parsed_origin[1] == expected_netloc)
+
+        def _check_csrf(self, raw_sid: str) -> bool:
+            if not self._check_same_origin():
+                return False
+            cand = (self.headers.get("X-CSRF-Token") or "").strip()
+            if not cand:
+                return False
+            expected = store.csrf_token_for_sid(raw_sid)
+            return hmac.compare_digest(cand, expected)
 
         def _cookie_header(self, sid_val: str, max_age: int = 14 * 86400) -> str:
             parts = [
@@ -612,7 +747,8 @@ def create_server(
                         self._send(404, b"Unknown case\n", "text/plain; charset=utf-8")
                         return
 
-                rater_id = store.verify_sid(self._cookie_sid())
+                raw_sid = self._cookie_sid()
+                rater_id = store.verify_sid(raw_sid)
                 if rater_id is None:
                     login_html = (
                         f'<div class="bar"><strong>多模态临床读片盲评 ({html.escape(slug)})</strong><span class="tag">Track B · L0</span></div>'
@@ -637,14 +773,22 @@ def create_server(
                 )
                 self._send(
                     200,
-                    render_html_shell(norm_base, slug, f"{slug} · 读片工作台", ws_html, initial_case_id=init_case),
+                    render_html_shell(
+                        norm_base,
+                        slug,
+                        f"{slug} · 读片工作台",
+                        ws_html,
+                        initial_case_id=init_case,
+                        csrf_token=store.csrf_token_for_sid(raw_sid or ""),
+                    ),
                     "text/html; charset=utf-8",
                     {"Cache-Control": "no-store"},
                 )
                 return
 
             if path == f"{norm_base}/api/state":
-                rater_id = store.verify_sid(self._cookie_sid())
+                raw_sid = self._cookie_sid()
+                rater_id = store.verify_sid(raw_sid)
                 if rater_id is None:
                     self._send(401, b'{"ok":false,"error":"unauthorized"}\n', "application/json; charset=utf-8")
                     return
@@ -666,7 +810,16 @@ def create_server(
                     )
                 self._send(
                     200,
-                    json.dumps({"ok": True, "slug": slug, "rater_anon_id": rater_id, "cases": cases_payload}, ensure_ascii=False).encode("utf-8"),
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "slug": slug,
+                            "rater_anon_id": rater_id,
+                            "csrf_token": store.csrf_token_for_sid(raw_sid or ""),
+                            "cases": cases_payload,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
                     "application/json; charset=utf-8",
                     {"Cache-Control": "no-store"},
                 )
@@ -690,6 +843,9 @@ def create_server(
             raw_body = self.rfile.read(cl) if 0 < cl <= 1024 * 1024 else b"{}"
 
             if path == f"{norm_base}/auth/login":
+                if not self._check_same_origin():
+                    self._send(403, b'{"ok":false,"error":"csrf_origin_rejected"}\n', "application/json; charset=utf-8")
+                    return
                 try:
                     obj = json.loads(raw_body.decode("utf-8"))
                 except Exception:
@@ -702,14 +858,21 @@ def create_server(
                 sid, rid = res
                 self._send(
                     200,
-                    json.dumps({"ok": True, "rater_anon_id": rid}).encode("utf-8"),
+                    json.dumps({"ok": True, "rater_anon_id": rid, "csrf_token": store.csrf_token_for_sid(sid)}).encode("utf-8"),
                     "application/json; charset=utf-8",
                     {"Set-Cookie": self._cookie_header(sid), "Cache-Control": "no-store"},
                 )
                 return
 
             if path == f"{norm_base}/auth/logout":
-                store.logout_sid(self._cookie_sid())
+                raw_sid = self._cookie_sid()
+                if not self._check_same_origin():
+                    self._send(403, b'{"ok":false,"error":"csrf_origin_rejected"}\n', "application/json; charset=utf-8")
+                    return
+                if store.verify_sid(raw_sid) is not None and not self._check_csrf(raw_sid or ""):
+                    self._send(403, b'{"ok":false,"error":"csrf_token_invalid"}\n', "application/json; charset=utf-8")
+                    return
+                store.logout_sid(raw_sid)
                 self._send(
                     200,
                     b'{"ok":true}\n',
@@ -719,9 +882,13 @@ def create_server(
                 return
 
             if path == f"{norm_base}/api/submit":
-                rater_id = store.verify_sid(self._cookie_sid())
+                raw_sid = self._cookie_sid()
+                rater_id = store.verify_sid(raw_sid)
                 if rater_id is None:
                     self._send(401, b'{"ok":false,"error":"unauthorized"}\n', "application/json; charset=utf-8")
+                    return
+                if not self._check_csrf(raw_sid or ""):
+                    self._send(403, b'{"ok":false,"error":"csrf_rejected"}\n', "application/json; charset=utf-8")
                     return
                 try:
                     obj = json.loads(raw_body.decode("utf-8"))
@@ -730,13 +897,16 @@ def create_server(
                     if case_obj is None:
                         self._send(404, b'{"ok":false,"error":"unknown_case"}\n', "application/json; charset=utf-8")
                         return
+                    raw_dur = obj.get("duration_ms")
+                    if isinstance(raw_dur, bool) or not isinstance(raw_dur, int):
+                        raise ValueError("duration_ms must be a positive integer")
                     saved = store.save_submission(
                         rater_id=rater_id,
                         case_obj=case_obj,
                         pref_slot=str(obj.get("preference") or ""),
                         confidence=int(obj.get("confidence", 0)),
                         note=str(obj.get("note") or ""),
-                        duration_ms=int(obj.get("duration_ms", 1)),
+                        duration_ms=raw_dur,
                     )
                 except Exception as exc:
                     self._send(422, json.dumps({"ok": False, "detail": str(exc)}).encode("utf-8"), "application/json; charset=utf-8")
@@ -763,10 +933,22 @@ def create_server(
 
 def main() -> int:
     port = int(os.environ.get("PORT", "8080"))
-    base_path = os.environ.get("EVAL_BASE_PATH", "/demo-app")
+    env_slug = os.environ.get("EVAL_SLUG", "").strip()
+    env_base = os.environ.get("EVAL_BASE_PATH", "").strip()
+    if env_base:
+        base_slug = validate_slug(env_base.strip("/"))
+        if env_slug and validate_slug(env_slug) != base_slug:
+            raise ValueError(f"EVAL_SLUG {env_slug!r} does not match EVAL_BASE_PATH {env_base!r}")
+        base_path = f"/{base_slug}"
+    elif env_slug:
+        base_path = f"/{validate_slug(env_slug)}"
+    else:
+        base_path = "/demo-app"
     data_dir = pathlib.Path(os.environ.get("EVAL_DATA_DIR", "/data"))
     secure = os.environ.get("EVAL_COOKIE_SECURE", "1").strip().lower() not in ("0", "false", "no")
     unhealthy = os.environ.get("SIMULATE_UNHEALTHY", "0").strip() == "1"
+    rubric_version = os.environ.get("EVAL_RUBRIC_VERSION")
+    public_origin = os.environ.get("EVAL_PUBLIC_ORIGIN")
     srv = create_server(
         host="0.0.0.0",
         port=port,
@@ -774,6 +956,8 @@ def main() -> int:
         data_dir=data_dir,
         cookie_secure=secure,
         simulate_unhealthy=unhealthy,
+        rubric_version=rubric_version,
+        public_origin=public_origin,
     )
     print(json.dumps({"ok": True, "base_path": base_path, "port": port, "simulate_unhealthy": unhealthy}), flush=True)
     try:
